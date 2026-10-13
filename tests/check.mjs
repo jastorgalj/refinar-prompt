@@ -354,6 +354,31 @@ assert('el pill dice que espera tu respuesta', /espera tu respuesta/.test(String
 forgetRounds()
 assert('al vaciar, el pill vuelve a esconderse', RefinarPill() === null)
 
+// 13) las preguntas: en SU sección, UNA sola vez y sin el encabezado del prompt refinado
+assert('questionsOnly saca el encabezado "PROMPT REFINADO (…)"',
+  !/PROMPT REFINADO/.test(questionsOnly(ANSWER_Q)) && /ME FALTAN DATOS/.test(questionsOnly(ANSWER_Q)))
+
+forgetRounds()
+$draft.set('idea que pregunta')
+nextAnswer = ANSWER_Q
+await refine()
+const stringsIn = node => {
+  const out = []
+  const walk = n => {
+    if (typeof n === 'string') { out.push(n); return }
+    if (!n || typeof n !== 'object') return
+    if (Array.isArray(n)) { n.forEach(walk); return }
+    walk(n.props?.children)
+  }
+  walk(node)
+  return out
+}
+const labels = stringsIn(RefinarPanel())
+assert('las preguntas tienen su propia sección', labels.includes('Preguntas del refinador'))
+assert('el encabezado "PROMPT REFINADO (…)" no se le muestra al usuario', !labels.some(s => /PROMPT REFINADO/.test(s)))
+assert('las preguntas se muestran UNA sola vez (sin la caja duplicada)', labels.filter(s => /ME FALTAN DATOS/.test(s)).length === 1)
+forgetRounds()
+
 console.log(checks.map(([l, ok]) => (ok ? 'PASS  ' : 'FAIL  ') + l).join('\\n'))
 const failed = checks.filter(([, ok]) => !ok).length
 console.log('\\n' + failed + ' fallos de ' + checks.length + ' checks')

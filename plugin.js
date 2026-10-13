@@ -14,7 +14,9 @@
  *      se refina lo que quedó escrito en el campo del panel. El panel mide SIEMPRE lo mismo
  *      (altura fija, lo que crece scrollea adentro); nada de esto entra al historial del modelo.
  *   3. Si el refinador devuelve "ME FALTAN DATOS", se responden EN EL PANEL (campo + Responder):
- *      no hay que ir al composer. Máximo 2 rondas.
+ *      no hay que ir al composer. Máximo 2 rondas. Las preguntas viven en SU PROPIA sección con
+ *      el campo de respuesta al lado (antes se veían DOS veces: la caja "Prompt refinado" caía al
+ *      texto crudo cuando no había bloque de código, y la otra era una caja sin título).
  *   3b. Cada refinado CERRADO queda en el **historial corto** de esa conversación (5 por chat):
  *      desde el panel podés volver a ver/copiar uno anterior y "volver al último".
  *   3c. El **pill bajo el composer** (`composer.underside`) muestra el estado sin abrir el panel:
@@ -307,6 +309,14 @@ function splitAnswer(text) {
   }
 }
 
+/** Las preguntas sin la línea de encabezado ("PROMPT REFINADO (copiar el bloque de abajo)"):
+ *  es lo que se muestra arriba del campo, para que se lea como preguntas y no como un prompt. */
+function questionsOnly(text) {
+  return String(text || '')
+    .replace(/^[^\n]*PROMPT REFINADO[^\n]*\n?/i, '')
+    .trim()
+}
+
 /** Guarda la respuesta del refinador: última respuesta + estado de la ronda. */
 function recordAnswer(sessionId, base, text, { openPanel = false, answering = false } = {}) {
   const clean = String(text || '').trim()
@@ -554,7 +564,10 @@ function RefinarPanel() {
   const shownId = useValue($shownId)
   const historyOpen = useValue($historyOpen)
   const shown = shownItem(focused, shownId)
-  const refined = shown?.prompt || shown?.text || ''
+  // Solo el bloque de código es "el prompt refinado". Si el refinador todavía no lo devolvió
+  // (solo hizo preguntas), la caja NO cae al texto crudo: eso duplicaba las preguntas.
+  const refined = shown?.prompt || ''
+  const questions = questionsOnly(round?.questions || '')
   const waiting = Boolean(round?.questions)
   const edited = rulesEdited()
   const draftText = useValue($draft)
@@ -617,7 +630,12 @@ function RefinarPanel() {
               }),
               tiny('➜ Usar en el chat', () => void toComposer(focused, refined, 'El prompt refinado'), 'outline')
             ],
-            jsx('div', { className: BOX, children: refined || '(todavía sin refinar)' })
+            jsx('div', {
+              className: BOX,
+              children:
+                refined ||
+                (waiting ? '(sin prompt todavía: el refinador necesita datos)' : '(todavía sin refinar)')
+            })
           ),
 
           // 2b) historial corto: los últimos refinados CERRADOS de esta conversación
@@ -677,31 +695,38 @@ function RefinarPanel() {
               })
             : null,
 
-          shown?.rest ? jsx('div', { className: BOX_SHORT, children: shown.rest }) : null,
+          // Las notas (SUPUESTOS / lo que faltó) van con TÍTULO: antes eran una caja gris sin
+          // encabezado, imposible de leer. Mientras se esperan respuestas las preguntas tienen
+          // su propia sección más abajo, así que acá no se repiten.
+          shown?.rest && !waiting
+            ? section('Notas del refinador', [], jsx('div', { className: BOX_SHORT, children: shown.rest }))
+            : null,
 
-          // 3) las preguntas del refinador se responden ACÁ, sin ir al composer
+          // 3) las preguntas del refinador: SU sección, con el campo de respuesta al lado.
           waiting
-            ? jsxs('div', {
-                className: 'flex shrink-0 flex-col gap-1',
-                children: [
-                  jsx('div', {
-                    className: 'text-[0.6875rem] text-(--ui-text-tertiary)',
-                    children: 'El refinador necesita saber'
-                  }),
-                  jsx(Textarea, {
-                    className: 'min-h-16 w-full text-xs',
-                    onChange: event => $answers.set(event.target.value),
-                    placeholder: 'Respondé acá (numerá si son varias) y apretá Responder',
-                    value: answers
-                  }),
+            ? section(
+                'Preguntas del refinador',
+                [
                   jsx(Button, {
                     size: 'xs',
                     variant: 'secondary',
                     onClick: () => void refine({ answers: $answers.get() }),
                     children: 'Responder'
                   })
-                ]
-              })
+                ],
+                jsxs('div', {
+                  className: 'flex flex-col gap-1',
+                  children: [
+                    jsx('div', { className: BOX_SHORT, children: questions }),
+                    jsx(Textarea, {
+                      className: 'min-h-16 w-full text-xs',
+                      onChange: event => $answers.set(event.target.value),
+                      placeholder: 'Respondé acá (numerá si son varias): no hace falta ir al composer',
+                      value: answers
+                    })
+                  ]
+                })
+              )
             : null,
 
       // 4) instrucciones editables (lo que se le manda al modelo)

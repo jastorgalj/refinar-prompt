@@ -1,6 +1,6 @@
 {
   "name": "hermes-plugin-refinar-prompt",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Hermes Desktop plugin: rewrite your messy draft into a clear prompt before sending it, without touching the conversation.",
   "license": "MIT",

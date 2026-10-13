@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.1
+
+- Las preguntas del refinador (`ME FALTAN DATOS`) viven en **su propia sección** (`Preguntas del
+  refinador`), con el campo de respuesta y el botón `Responder` al lado. Antes se veían DOS veces:
+  la caja "Prompt refinado" caía al texto crudo cuando la respuesta no traía bloque de código, y el
+  resto salía además en una caja gris sin título.
+- El encabezado `PROMPT REFINADO (copiar el bloque de abajo)` ya no se le muestra al usuario.
+- Las notas (`SUPUESTOS`) van con título: `Notas del refinador`.
+
 ## 0.2.0
 
 - Panel con altura FIJA (`h-[28rem]`): ya no se estira cuando llega la respuesta; cada caja y el
