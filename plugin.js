@@ -6,10 +6,13 @@
  *      (o ⌘K → "Refinar prompt").
  *   2. **Default sin contexto**: la llamada es `llm.oneshot` (stateless) — el ÚNICO material es
  *      tu borrador. La conversación NO viaja, así que es imposible que arrastre temas viejos.
- *      El original SALE del composer (no queda colgado en el input del chat) y aparece en el panel:
- *        · "Tu idea (original)"  → [Copiar] [↩ Devolver al composer]
+ *      Al abrir el panel se trae lo que hay en el composer a un CAMPO EDITABLE, y al refinar el
+ *      original sale del composer (no queda colgado en el input del chat):
+ *        · "Tu idea (editable)"  → [Copiar] [↩ Devolver al composer]
  *        · "Prompt refinado"     → [Copiar] [➜ Usar en el chat]   (lo pone en el input, lo mandás vos)
- *      El panel se abre solo; nada de esto entra al historial del modelo.
+ *      Quién manda al refinar: si el composer tiene texto NUEVO gana el composer; si está vacío,
+ *      se refina lo que quedó escrito en el campo del panel. El panel mide SIEMPRE lo mismo
+ *      (altura fija, lo que crece scrollea adentro); nada de esto entra al historial del modelo.
  *   3. Si el refinador devuelve "ME FALTAN DATOS", se responden EN EL PANEL (campo + Responder):
  *      no hay que ir al composer. Máximo 2 rondas.
  *   4. ⌘K → "Refinar prompt: con el contexto del chat" es el camino con `prompt.btw`: la
@@ -120,6 +123,7 @@ const $answers = atom('') // respuestas a "ME FALTAN DATOS" escritas DENTRO del 
 const $busy = atom(false) // hay un refinado en vuelo (para el icono girando del chip)
 const $rules = atom({ ...DEFAULT_RULES }) // instrucciones editables { open, context }
 const $rulesOpen = atom(false) // editor de instrucciones desplegado en el panel
+const $draft = atom('') // el texto editable del panel: lo que se refina (sale del composer o se edita acá)
 let store = null // ctx.storage, capturado en register()
 
 /** Instrucciones activas (una vacía cae al default: nunca se manda un brief en blanco). */
@@ -219,6 +223,14 @@ async function composerDraft(ids) {
   }
 }
 
+/** Trae al panel el texto que hay AHORA en el composer (se llama al abrir el panel). */
+async function syncDraftFromComposer() {
+  const ids = targetSessions()
+  if (!ids.length) return
+  const text = await composerDraft(ids)
+  if (text) $draft.set(text)
+}
+
 function roundText(round, answers) {
   const parts = []
   if (round.draft) parts.push(`Borrador original (lo que quiero decir):\n-----\n${round.draft}\n-----`)
@@ -291,7 +303,18 @@ async function refine({ useContext = false, answers = null, again = null } = {})
   const sessionId = ids[0]
   const fromPanel = typeof answers === 'string' && answers.trim().length > 0
   const retry = typeof again === 'string' && again.trim().length > 0
-  const draft = fromPanel ? answers.trim() : retry ? again.trim() : await composerDraft(ids)
+  const composerText = fromPanel || retry ? '' : await composerDraft(ids)
+  const panelText = String($draft.get() || '').trim()
+  // Quién manda: si el composer tiene texto NUEVO (distinto al que ya está en el panel) gana el
+  // composer; si está vacío, se refina lo que quedó escrito/editado en el panel.
+  const draft = fromPanel
+    ? answers.trim()
+    : retry
+      ? again.trim()
+      : composerText && composerText !== panelText
+        ? composerText
+        : panelText || composerText
+  if (!fromPanel && draft) $draft.set(draft)
   const round = openRound(sessionId)
   // Solo es "respuesta a la ronda" si la ronda PREGUNTÓ algo (ME FALTAN DATOS) y hay respuestas
   // (escritas en el panel, o el composer con texto distinto al borrador original).
@@ -424,13 +447,17 @@ function ago(ts) {
   return mins < 60 ? `hace ${mins} min` : `hace ${Math.round(mins / 60)} h`
 }
 
-// Los recuadros de texto: se ajustan al ancho del panel (nunca un ancho fijo propio, que era lo
-// que se salía del borde del popover) y scrollean por dentro cuando el contenido es largo.
-const PREVIEW =
-  'max-h-44 overflow-auto whitespace-pre-wrap rounded-md border border-(--ui-stroke-secondary) p-2 text-xs leading-4'
+// Recuadros de ALTURA FIJA: el panel no cambia de tamaño según el contenido (cada caja scrollea
+// por dentro). El ancho lo pone el popover; acá nunca va un ancho propio.
+const BOX =
+  'h-[8rem] w-full overflow-auto whitespace-pre-wrap rounded-md border border-(--ui-stroke-secondary) p-2 text-xs leading-4'
+const BOX_EDIT =
+  'h-[8rem] w-full resize-none overflow-auto rounded-md border border-(--ui-stroke-secondary) p-2 text-xs leading-4'
+const BOX_SHORT =
+  'max-h-[5.5rem] w-full overflow-auto whitespace-pre-wrap rounded-md border border-(--ui-stroke-secondary) p-2 text-xs leading-4'
 
-/** Una sección del panel: título + acciones a la derecha + el recuadro de texto. */
-function section(title, actions, body) {
+/** Una sección del panel: título + acciones a la derecha + el nodo que le pases (caja o textarea). */
+function section(title, actions, bodyNode) {
   return jsxs('div', {
     className: 'flex flex-col gap-1',
     children: [
@@ -441,7 +468,7 @@ function section(title, actions, body) {
           jsxs('div', { className: 'flex items-center gap-1', children: actions })
         ]
       }),
-      jsx('div', { className: PREVIEW, children: body })
+      bodyNode
     ]
   })
 }
@@ -458,19 +485,18 @@ function RefinarPanel() {
   const rulesOpen = useValue($rulesOpen)
   const round = focused ? rounds[focused] : null
   const last = readLast(focused)
-  const original = last?.draft || round?.draft || ''
   const refined = last?.prompt || last?.text || ''
   const waiting = Boolean(round?.questions)
   const edited = rulesEdited()
+  const draftText = useValue($draft)
 
   return jsxs('div', {
-    // `--radix-popover-content-available-height` lo setea Radix: si el panel no entra en la
-    // ventana, scrollea entero en vez de cortarse.
-    className:
-      'flex w-full max-h-[var(--radix-popover-content-available-height)] flex-col gap-3 overflow-auto text-sm',
+    // Altura FIJA: la pone el PopoverContent, así el panel mide siempre lo mismo y no se estira
+    // cuando llega la respuesta. El bloque del medio scrollea; cada caja scrollea por dentro.
+    className: 'flex h-full w-full flex-col gap-3 text-sm',
     children: [
       jsxs('div', {
-        className: 'flex items-center justify-between gap-2',
+        className: 'flex shrink-0 items-center justify-between gap-2',
         children: [
           jsx('div', { className: 'font-medium', children: 'Refinador' }),
           jsx('div', {
@@ -484,64 +510,72 @@ function RefinarPanel() {
         ]
       }),
 
-      // 1) el texto original del usuario (lo que había en el composer al refinar)
-      section(
-        'Tu idea (original)',
-        [
-          jsx(CopyButton, {
-            text: () => original,
-            label: 'Copiar tu texto original',
-            buttonSize: 'micro',
-            buttonVariant: 'ghost',
-            children: 'Copiar'
-          }),
-          tiny('↩ Devolver al composer', () => void toComposer(focused, original, 'Tu texto original'), 'outline')
-        ],
-        original || '(nada guardado todavía: escribí tu idea en el composer y apretá Refinar)'
-      ),
-
-      // 2) el prompt refinado
-      section(
-        'Prompt refinado',
-        [
-          jsx(CopyButton, {
-            text: () => refined,
-            label: 'Copiar el prompt refinado (solo el texto, sin las vallas del bloque)',
-            buttonSize: 'micro',
-            buttonVariant: 'ghost',
-            children: 'Copiar'
-          }),
-          tiny('➜ Usar en el chat', () => void toComposer(focused, refined, 'El prompt refinado'), 'outline')
-        ],
-        refined || '(todavía sin refinar)'
-      ),
-
-      last?.rest ? jsx('div', { className: PREVIEW, children: last.rest }) : null,
-
-      // 3) las preguntas del refinador se responden ACÁ, sin ir al composer
-      waiting
-        ? jsxs('div', {
-            className: 'flex flex-col gap-1',
-            children: [
-              jsx('div', {
-                className: 'text-[0.6875rem] text-(--ui-text-tertiary)',
-                children: 'El refinador necesita saber'
+      jsxs('div', {
+        className: 'flex min-h-0 flex-1 flex-col gap-3 overflow-auto pr-1',
+        children: [
+          // 1) tu idea: EDITABLE acá mismo (al abrir el panel se trae lo que hay en el composer)
+          section(
+            'Tu idea (editable)',
+            [
+              jsx(CopyButton, {
+                text: () => draftText,
+                label: 'Copiar tu texto',
+                buttonSize: 'micro',
+                buttonVariant: 'ghost',
+                children: 'Copiar'
               }),
-              jsx(Textarea, {
-                className: 'min-h-16 text-xs',
-                onChange: event => $answers.set(event.target.value),
-                placeholder: 'Respondé acá (numerá si son varias) y apretá Responder',
-                value: answers
+              tiny('↩ Devolver al composer', () => void toComposer(focused, draftText, 'Tu texto'), 'outline')
+            ],
+            jsx(Textarea, {
+              className: BOX_EDIT,
+              onChange: event => $draft.set(event.target.value),
+              placeholder: 'Escribí o pegá tu idea acá (lo que tengas en el composer viene solo al abrir el panel)',
+              value: draftText
+            })
+          ),
+
+          // 2) el prompt refinado
+          section(
+            'Prompt refinado',
+            [
+              jsx(CopyButton, {
+                text: () => refined,
+                label: 'Copiar el prompt refinado (solo el texto, sin las vallas del bloque)',
+                buttonSize: 'micro',
+                buttonVariant: 'ghost',
+                children: 'Copiar'
               }),
-              jsx(Button, {
-                size: 'xs',
-                variant: 'secondary',
-                onClick: () => void refine({ answers: $answers.get() }),
-                children: 'Responder'
+              tiny('➜ Usar en el chat', () => void toComposer(focused, refined, 'El prompt refinado'), 'outline')
+            ],
+            jsx('div', { className: BOX, children: refined || '(todavía sin refinar)' })
+          ),
+
+          last?.rest ? jsx('div', { className: BOX_SHORT, children: last.rest }) : null,
+
+          // 3) las preguntas del refinador se responden ACÁ, sin ir al composer
+          waiting
+            ? jsxs('div', {
+                className: 'flex shrink-0 flex-col gap-1',
+                children: [
+                  jsx('div', {
+                    className: 'text-[0.6875rem] text-(--ui-text-tertiary)',
+                    children: 'El refinador necesita saber'
+                  }),
+                  jsx(Textarea, {
+                    className: 'min-h-16 w-full text-xs',
+                    onChange: event => $answers.set(event.target.value),
+                    placeholder: 'Respondé acá (numerá si son varias) y apretá Responder',
+                    value: answers
+                  }),
+                  jsx(Button, {
+                    size: 'xs',
+                    variant: 'secondary',
+                    onClick: () => void refine({ answers: $answers.get() }),
+                    children: 'Responder'
+                  })
+                ]
               })
-            ]
-          })
-        : null,
+            : null,
 
       // 4) instrucciones editables (lo que se le manda al modelo)
       jsxs('div', {
@@ -590,18 +624,20 @@ function RefinarPanel() {
               })
             : null
         ]
+      })
+        ]
       }),
 
       jsxs('div', {
-        className: 'flex flex-wrap items-center gap-2',
+        className: 'flex shrink-0 flex-wrap items-center gap-2',
         children: [
-          // Si ya hay un original en el panel, el botón principal re-refina ESE texto (el composer
-          // quedó vacío al refinar). Sin nada refinado todavía, refina lo que haya en el composer.
+          // El campo de arriba es la fuente de verdad: si tiene texto, se refina eso (lo que ves).
+          // Si está vacío, refine() busca en el composer / último mensaje del chat.
           jsx(Button, {
             size: 'xs',
             variant: 'secondary',
-            onClick: () => (last?.draft ? void refine({ again: last.draft }) : void refine()),
-            children: last?.draft ? '↻ Refinar de nuevo' : 'Refinar ahora'
+            onClick: () => (draftText ? void refine({ again: draftText }) : void refine()),
+            children: draftText ? '↻ Refinar de nuevo' : 'Refinar ahora'
           }),
           tiny('Con contexto del chat', () => void refine({ useContext: true }), 'outline'),
           tiny('Vaciar contexto', () => forgetRounds(), 'outline')
@@ -637,7 +673,11 @@ function RefinarChip() {
 
   return jsxs(Popover, {
     open,
-    onOpenChange: value => $panel.set(value),
+    onOpenChange: value => {
+      $panel.set(value)
+      // Al abrir, se trae lo que hay AHORA en el composer para poder editarlo acá adentro.
+      if (value) void syncDraftFromComposer()
+    },
     children: [
       jsx(PopoverTrigger, {
         asChild: true,
@@ -654,14 +694,15 @@ function RefinarChip() {
           children: icon
         })
       }),
-      // El ancho va acá (el default del PopoverContent es w-72 = 288px, y el contenido se salía
-      // del recuadro). Con max-w clamp el panel nunca se sale de la ventana, aunque sea chica.
+      // Altura FIJA (h-[28rem]) para que el panel mida siempre lo mismo: lo que crece scrollea
+      // adentro (el bloque del medio y cada caja). El ancho va acá: el default del PopoverContent
+      // es w-72 = 288px y el contenido se salía del recuadro.
       jsx(PopoverContent, {
         align: 'end',
         side: 'top',
         sideOffset: 10,
         collisionPadding: 12,
-        className: 'w-[38rem] max-w-[calc(100vw-1.5rem)] p-3',
+        className: 'h-[28rem] max-h-[calc(100vh-5rem)] w-[38rem] max-w-[calc(100vw-1.5rem)] overflow-hidden p-3',
         children: jsx(RefinarPanel, {})
       })
     ]
@@ -693,7 +734,10 @@ export default {
           keywords: ['refinar', 'panel', 'contexto', 'copiar', 'vaciar', 'ronda'],
           detail: () =>
             Object.keys(readRounds()).length ? 'hay contexto anterior guardado' : 'sin contexto anterior',
-          run: () => $panel.set(true)
+          run: () => {
+            void syncDraftFromComposer()
+            $panel.set(true)
+          }
         }
       },
       {

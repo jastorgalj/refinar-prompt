@@ -9,14 +9,16 @@ ensuciar el chat ni el contexto del modelo.
 ## Qué hace
 
 Escribís tu idea enredada en el composer (sin enviarla) → `Ctrl/Windows + Alt + Q` (o ⌘K →
-*Refinar prompt*). El refinador devuelve el pedido ordenado en un panel, con dos secciones:
+*Refinar prompt*). Al abrir el panel, lo que tenés en el composer **se trae a un campo editable**;
+el panel tiene dos secciones y mide siempre lo mismo:
 
-- **Tu idea (original)** — `Copiar` · `↩ Devolver al composer`
+- **Tu idea (editable)** — editás ahí mismo · `Copiar` · `↩ Devolver al composer`
 - **Prompt refinado** — `Copiar` · `➜ Usar en el chat` (lo deja en el input, lo enviás vos)
 
-Al refinar, el original **sale del composer** (no queda colgado en el input) y todo vive en el
-panel, que se abre solo. Si el refinador necesita un dato, devuelve `ME FALTAN DATOS` y se
-responde **dentro del panel**: eso abre una 2ª ronda, máximo dos.
+Al refinar, el original **sale del composer** (no queda colgado en el input) y el campo del panel
+queda como fuente de verdad: si el composer tiene texto **nuevo** gana el composer; si está vacío,
+se refina lo que escribiste en el panel. Si el refinador necesita un dato, devuelve `ME FALTAN DATOS`
+y se responde **dentro del panel**: eso abre una 2ª ronda, máximo dos.
 
 Alcance (lo que hace y lo que no): **enriquece el pedido** — objetivo, sistema, paths, alcance,
 restricciones, cómo se verifica — pero **no lo resuelve**: no da la solución, el diseño ni los

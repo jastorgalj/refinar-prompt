@@ -116,9 +116,11 @@ assert('ronda 2 sigue siendo stateless y manda borrador + preguntas + respuestas
   lastCall().method === 'llm.oneshot' && lastCall().params.input.includes('Borrador original') && lastCall().params.input.includes('solo Chile'))
 assert('despues de la ronda 2 el estado queda limpio', round() === undefined)
 
-// 5) sin borrador -> con contexto (prompt.btw): único modo de ver el último mensaje del chat
+// 5) sin borrador (ni en el composer ni en el panel) -> con contexto (prompt.btw):
+//    es el único modo de ver el último mensaje del chat
 forgetRounds()
 draft = ''
+$draft.set('')
 await refine()
 assert('sin borrador usa prompt.btw (con contexto)', lastCall().method === 'prompt.btw')
 const btwTask = round()?.taskId
@@ -262,6 +264,40 @@ await refine({ answers: 'respuesta' })
 assert('la instrucción editada se mantiene en la ronda 2', lastCall().params.instructions.startsWith('REGLA CUSTOM DEL USUARIO'))
 assert('la ronda 2 agrega la nota de cierre', lastCall().params.instructions.includes('devolvé el prompt FINAL'))
 resetRules()
+
+// 11) el campo del panel: al abrir trae el composer, se puede editar y manda
+forgetRounds()
+draft = 'texto que está en el composer'
+$draft.set('')
+await syncDraftFromComposer()
+assert('al abrir el panel, el texto del composer aparece en el campo editable', $draft.get() === 'texto que está en el composer')
+
+$draft.set('texto editado en el panel')
+draft = ''
+nextAnswer = ANSWER
+await refine()
+assert('si el composer está vacío se refina lo editado en el panel', lastCall().params.input.includes('texto editado en el panel'))
+
+draft = 'idea nueva escrita en el composer'
+nextAnswer = ANSWER
+await refine()
+assert('si el composer tiene texto nuevo, gana el composer', lastCall().params.input.includes('idea nueva escrita en el composer'))
+assert('y ese texto pasa a ser el del panel', $draft.get() === 'idea nueva escrita en el composer')
+
+// el popover tiene altura FIJA: el panel no cambia de tamaño cuando llega la respuesta
+const popoverContent = (() => {
+  let found = null
+  const walk = node => {
+    if (!node || typeof node !== 'object' || found) return
+    if (Array.isArray(node)) { node.forEach(walk); return }
+    if (node.type === PopoverContent) { found = node; return }
+    walk(node.props?.children)
+  }
+  walk(chipTree())
+  return found
+})()
+assert('el panel tiene altura fija (no se estira al responder)', (popoverContent?.props?.className || '').includes('h-[28rem]'))
+assert('el panel monta la vista del refinador', typeof popoverContent?.props?.children?.type === 'function')
 
 console.log(checks.map(([l, ok]) => (ok ? 'PASS  ' : 'FAIL  ') + l).join('\\n'))
 const failed = checks.filter(([, ok]) => !ok).length
