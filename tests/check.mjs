@@ -52,6 +52,7 @@ const cn = (...a) => a.filter(Boolean).join(' ')
 const haptic = () => {}
 const KEYBINDS_AREA = 'keybinds'
 const PALETTE_AREA = 'palette'
+const COMPOSER_AREAS = { underside: 'composer.underside' }
 
 const host = {
   state: { focusedSessionId: { get: () => focusedId }, activeSessionId: { get: () => focusedId } },
@@ -298,6 +299,60 @@ const popoverContent = (() => {
 })()
 assert('el panel tiene altura fija (no se estira al responder)', (popoverContent?.props?.className || '').includes('h-[28rem]'))
 assert('el panel monta la vista del refinador', typeof popoverContent?.props?.children?.type === 'function')
+
+// 12) historial corto + pill de estado
+forgetRounds()
+const hist = () => readHistory('sess-1')
+
+// un refinado cerrado entra al historial
+draft = 'primera idea'
+$draft.set('primera idea')
+nextAnswer = ANSWER
+await refine()
+assert('un refinado cerrado va al historial', hist().length === 1 && hist()[0].draft === 'primera idea')
+assert('el item del historial guarda el prompt sin las vallas', hist()[0].prompt.startsWith('Quiero que arregles'))
+
+// el intermedio de una ronda NO entra (solo el cerrado)
+forgetRounds()
+nextAnswer = ANSWER_Q
+await refine()
+assert('el intermedio con ME FALTAN DATOS no ensucia el historial', hist().length === 0)
+nextAnswer = ANSWER
+await refine({ answers: 'respuesta' })
+assert('el cierre de la ronda SÍ entra al historial', hist().length === 1)
+
+// tope de 5, más nuevo primero
+forgetRounds()
+for (let i = 1; i <= 6; i++) {
+  $draft.set('idea ' + i)
+  nextAnswer = ANSWER
+  await refine({ again: 'idea ' + i })
+}
+assert('el historial se corta en 5', hist().length === 5)
+assert('el historial queda con el más nuevo primero', hist()[0].draft === 'idea 6' && hist()[4].draft === 'idea 2')
+
+// elegir uno viejo del historial y volver al último
+const older = hist()[3]
+$shownId.set(older.id)
+assert('se puede mirar un refinado viejo del historial', shownItem('sess-1', $shownId.get())?.draft === older.draft)
+assert('cada refinado del historial tiene id propio', new Set(hist().map(i => i.id)).size === hist().length)
+$shownId.set(null)
+assert('sin selección se muestra el último', shownItem('sess-1', null)?.draft === 'idea 6')
+
+// vaciar contexto también vacía el historial de esa conversación
+forgetRounds()
+assert('vaciar contexto limpia el historial', hist().length === 0)
+
+// pill: registrado en el composer y visible solo con algo pendiente
+assert('el pill quedó registrado bajo el composer', registered.some(c => c.area === COMPOSER_AREAS.underside))
+assert('sin nada pendiente el pill no se muestra', RefinarPill() === null)
+nextAnswer = ANSWER_Q
+$draft.set('idea que pregunta')
+await refine()
+assert('esperando respuestas el pill se muestra', RefinarPill()?.props?.['data-hermes-refinar-pill'] === '1')
+assert('el pill dice que espera tu respuesta', /espera tu respuesta/.test(String(RefinarPill()?.props?.children)))
+forgetRounds()
+assert('al vaciar, el pill vuelve a esconderse', RefinarPill() === null)
 
 console.log(checks.map(([l, ok]) => (ok ? 'PASS  ' : 'FAIL  ') + l).join('\\n'))
 const failed = checks.filter(([, ok]) => !ok).length

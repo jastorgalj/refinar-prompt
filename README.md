@@ -14,6 +14,10 @@ el panel tiene dos secciones y mide siempre lo mismo:
 
 - **Tu idea (editable)** — editás ahí mismo · `Copiar` · `↩ Devolver al composer`
 - **Prompt refinado** — `Copiar` · `➜ Usar en el chat` (lo deja en el input, lo enviás vos)
+- **Historial (5)** — los últimos refinados cerrados de esa conversación: volvés a ver o copiar uno
+  anterior, y `← volver al último`.
+- **Pill bajo el composer** — el estado a la vista sin abrir el panel: aparece solo mientras refina
+  o mientras espera tu respuesta (click = abre el panel).
 
 Al refinar, el original **sale del composer** (no queda colgado en el input) y el campo del panel
 queda como fuente de verdad: si el composer tiene texto **nuevo** gana el composer; si está vacío,

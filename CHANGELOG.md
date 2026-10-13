@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0
+
+- Panel con altura FIJA (`h-[28rem]`): ya no se estira cuando llega la respuesta; cada caja y el
+  bloque del medio scrollean por dentro, y las acciones quedan fijas abajo.
+- Campo **editable** en el panel: al abrirlo se trae el texto del composer. Al refinar gana el
+  composer si tiene texto nuevo; si está vacío, se refina lo editado en el panel.
+- **Historial corto** por conversación (5 refinados cerrados): ver, copiar uno anterior y volver al
+  último. Los intermedios de una ronda no lo ensucian.
+- **Pill bajo el composer**: el estado sin abrir el panel, solo cuando hay algo pendiente.
+- Cada refinado del historial tiene id propio (dos refinados en el mismo milisegundo ya no se
+  confunden entre sí).
+
 ## 0.1.0
 
 - Panel con dos secciones: original (copiar / devolver al composer) y prompt refinado

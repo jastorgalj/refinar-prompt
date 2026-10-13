@@ -15,6 +15,10 @@
  *      (altura fija, lo que crece scrollea adentro); nada de esto entra al historial del modelo.
  *   3. Si el refinador devuelve "ME FALTAN DATOS", se responden EN EL PANEL (campo + Responder):
  *      no hay que ir al composer. Máximo 2 rondas.
+ *   3b. Cada refinado CERRADO queda en el **historial corto** de esa conversación (5 por chat):
+ *      desde el panel podés volver a ver/copiar uno anterior y "volver al último".
+ *   3c. El **pill bajo el composer** (`composer.underside`) muestra el estado sin abrir el panel:
+ *      aparece solo mientras refina o mientras espera tu respuesta, y abre el panel al clickear.
  *   4. ⌘K → "Refinar prompt: con el contexto del chat" es el camino con `prompt.btw`: la
  *      conversación viaja, pero limitada a resolver nombres/paths que el borrador mencione.
  *      También es el camino automático cuando el composer está vacío (refinar el último mensaje
@@ -51,6 +55,7 @@ import {
   Button,
   cn,
   Codicon,
+  COMPOSER_AREAS,
   CopyButton,
   haptic,
   host,
@@ -124,6 +129,10 @@ const $busy = atom(false) // hay un refinado en vuelo (para el icono girando del
 const $rules = atom({ ...DEFAULT_RULES }) // instrucciones editables { open, context }
 const $rulesOpen = atom(false) // editor de instrucciones desplegado en el panel
 const $draft = atom('') // el texto editable del panel: lo que se refina (sale del composer o se edita acá)
+const $history = atom({}) // { [sessionId]: [ {id, draft, prompt, rest, text, at} ] } — refinados CERRADOS, más nuevo primero
+const $shownId = atom(null) // `id` del refinado del historial que se está mirando (null = el último)
+const $historyOpen = atom(false) // lista de historial desplegada en el panel
+const HISTORY_MAX = 5 // refinados guardados por conversación
 let store = null // ctx.storage, capturado en register()
 
 /** Instrucciones activas (una vacía cae al default: nunca se manda un brief en blanco). */
@@ -164,11 +173,13 @@ function hydrate() {
   try {
     $rounds.set(store?.get('rounds', {}) || {})
     $lasts.set(store?.get('lasts', {}) || {})
+    $history.set(store?.get('history', {}) || {})
     const saved = store?.get('rules', null)
     $rules.set(saved && typeof saved === 'object' ? { ...DEFAULT_RULES, ...saved } : { ...DEFAULT_RULES })
   } catch {
     $rounds.set({})
     $lasts.set({})
+    $history.set({})
     $rules.set({ ...DEFAULT_RULES })
   }
 }
@@ -198,6 +209,48 @@ function writeLast(sessionId, last) {
 
 /** Última respuesta de esa conversación (null si nunca se refinó ahí). */
 const readLast = sessionId => (sessionId ? $lasts.get()[sessionId] || null : null)
+
+/** Historial de refinados CERRADOS de esa conversación (más nuevo primero). */
+const readHistory = sessionId => (sessionId ? $history.get()[sessionId] || [] : [])
+
+// Id propio por refinado: `at` NO alcanza como identidad (dos refinados en el mismo milisegundo
+// compartían timestamp y el historial mostraba el equivocado).
+let itemSeq = 0
+const nextItemId = () => 'r' + Date.now().toString(36) + '-' + ++itemSeq
+
+/**
+ * El refinado que hay que mostrar: el elegido en el historial (`shownId`) o el último.
+ * Un `shownId` que ya no existe (se vació el historial) cae al último, sin romper nada.
+ */
+function shownItem(sessionId, shownId) {
+  const last = readLast(sessionId)
+  if (!shownId) return last
+  return readHistory(sessionId).find(item => item.id === shownId) || last
+}
+
+function pushHistory(sessionId, item) {
+  const all = { ...$history.get() }
+  all[sessionId] = [item, ...(all[sessionId] || [])].slice(0, HISTORY_MAX)
+  $history.set(all)
+  $shownId.set(null) // un refinado nuevo se mira solo (si estabas viendo uno viejo, volvés al último)
+  try {
+    store?.set('history', all)
+  } catch {
+    /* sin storage, el historial dura la sesión */
+  }
+}
+
+function clearHistory(sessionId) {
+  const all = { ...$history.get() }
+  delete all[sessionId]
+  $history.set(all)
+  $shownId.set(null)
+  try {
+    store?.set('history', all)
+  } catch {
+    /* idem */
+  }
+}
 
 /** Ronda abierta de esa sesión, o null si no hay / venció. */
 function openRound(sessionId) {
@@ -258,16 +311,25 @@ function splitAnswer(text) {
 function recordAnswer(sessionId, base, text, { openPanel = false, answering = false } = {}) {
   const clean = String(text || '').trim()
   if (!clean) return
-  writeLast(sessionId, {
+  const split = splitAnswer(clean)
+  const item = {
+    id: nextItemId(),
     text: clean,
-    ...splitAnswer(clean),
+    prompt: split.prompt,
+    rest: split.rest,
     draft: base?.draft || '',
     at: Date.now()
-  })
+  }
+  writeLast(sessionId, item)
   const rounds = readRounds()
   // Si el refinador no pidió datos no hay nada que responder: la ronda se cierra sola.
-  if (answering || !/ME FALTAN DATOS/i.test(clean)) delete rounds[sessionId]
-  else rounds[sessionId] = { ...base, at: Date.now(), questions: clean }
+  if (answering || !/ME FALTAN DATOS/i.test(clean)) {
+    delete rounds[sessionId]
+    // Al historial va solo el refinado CERRADO (el intermedio de una ronda no ensucia la lista).
+    pushHistory(sessionId, item)
+  } else {
+    rounds[sessionId] = { ...base, at: Date.now(), questions: clean }
+  }
   writeRounds(rounds)
   // El panel se abre solo únicamente si seguís en esa conversación: si te cambiaste, el estado
   // queda guardado para cuando vuelvas y no aparece un popover de otro chat.
@@ -431,11 +493,13 @@ function forgetRounds() {
     delete rounds[sessionId]
     writeRounds(rounds)
     writeLast(sessionId, null)
+    clearHistory(sessionId)
   } else {
     writeRounds({})
     $lasts.set({})
+    $history.set({})
   }
-  host.notify({ kind: 'info', message: 'Refinar: contexto vaciado — el próximo refinado arranca de cero.' })
+  host.notify({ kind: 'info', message: 'Refinar: contexto vaciado — ronda e historial de esta conversación.' })
 }
 
 // ── UI: chip en la barra de estado + pantallita ─────────────────────────────────────────
@@ -485,7 +549,12 @@ function RefinarPanel() {
   const rulesOpen = useValue($rulesOpen)
   const round = focused ? rounds[focused] : null
   const last = readLast(focused)
-  const refined = last?.prompt || last?.text || ''
+  const allHistory = useValue($history)
+  const history = focused ? allHistory[focused] || [] : []
+  const shownId = useValue($shownId)
+  const historyOpen = useValue($historyOpen)
+  const shown = shownItem(focused, shownId)
+  const refined = shown?.prompt || shown?.text || ''
   const waiting = Boolean(round?.questions)
   const edited = rulesEdited()
   const draftText = useValue($draft)
@@ -534,10 +603,11 @@ function RefinarPanel() {
             })
           ),
 
-          // 2) el prompt refinado
+          // 2) el prompt refinado (el último, o el que elegiste del historial)
           section(
-            'Prompt refinado',
+            shownId ? `Prompt refinado · ${ago(shown?.at)}` : 'Prompt refinado',
             [
+              shownId ? tiny('← volver al último', () => $shownId.set(null), 'outline') : null,
               jsx(CopyButton, {
                 text: () => refined,
                 label: 'Copiar el prompt refinado (solo el texto, sin las vallas del bloque)',
@@ -550,7 +620,64 @@ function RefinarPanel() {
             jsx('div', { className: BOX, children: refined || '(todavía sin refinar)' })
           ),
 
-          last?.rest ? jsx('div', { className: BOX_SHORT, children: last.rest }) : null,
+          // 2b) historial corto: los últimos refinados CERRADOS de esta conversación
+          history.length
+            ? jsxs('div', {
+                className: 'flex shrink-0 flex-col gap-1',
+                children: [
+                  jsxs('div', {
+                    className: 'flex items-center justify-between gap-2',
+                    children: [
+                      jsx('button', {
+                        className: 'text-left text-[0.6875rem] text-(--ui-text-tertiary) hover:text-foreground',
+                        onClick: () => $historyOpen.set(!historyOpen),
+                        type: 'button',
+                        children: `${historyOpen ? '▾' : '▸'} Historial (${history.length})`
+                      }),
+                      historyOpen ? tiny('Vaciar historial', () => clearHistory(focused), 'outline') : null
+                    ]
+                  }),
+                  historyOpen
+                    ? jsx('div', {
+                        className: 'flex flex-col gap-1',
+                        children: history.map(item =>
+                          jsxs(
+                            'div',
+                            {
+                              className: cn(
+                                'flex items-center gap-2 rounded-md border px-2 py-1',
+                                item.id === shown?.id
+                                  ? 'border-(--ui-accent)'
+                                  : 'border-(--ui-stroke-secondary)'
+                              ),
+                              key: item.id,
+                              children: [
+                                jsx('button', {
+                                  className:
+                                    'min-w-0 flex-1 truncate text-left text-[0.6875rem] text-(--ui-text-secondary) hover:text-foreground',
+                                  onClick: () => $shownId.set(item.id),
+                                  title: item.draft || item.prompt,
+                                  type: 'button',
+                                  children: `${ago(item.at)} · ${(item.draft || item.prompt || '').slice(0, 70)}`
+                                }),
+                                jsx(CopyButton, {
+                                  text: () => item.prompt || item.text,
+                                  label: 'Copiar este prompt',
+                                  buttonSize: 'micro',
+                                  buttonVariant: 'ghost',
+                                  children: 'Copiar'
+                                })
+                              ]
+                            }
+                          )
+                        )
+                      })
+                    : null
+                ]
+              })
+            : null,
+
+          shown?.rest ? jsx('div', { className: BOX_SHORT, children: shown.rest }) : null,
 
           // 3) las preguntas del refinador se responden ACÁ, sin ir al composer
           waiting
@@ -709,6 +836,37 @@ function RefinarChip() {
   })
 }
 
+/**
+ * Pill bajo el composer (`composer.underside`): aparece SOLO cuando hay algo pendiente —
+ * refinando o esperando tus respuestas. Con el resultado listo no se muestra (el panel ya se
+ * abrió solo; un cartel permanente sería ruido).
+ */
+function RefinarPill() {
+  const rounds = useValue($rounds)
+  const focused = useValue(host.state.focusedSessionId)
+  const busy = useValue($busy)
+  const round = focused ? rounds[focused] : null
+  const waiting = Boolean(round?.questions)
+  const working = busy || Boolean(round && !round.questions)
+  if (!working && !waiting) return null
+
+  return jsx('button', {
+    'data-hermes-refinar-pill': '1',
+    children: working ? '⟳ Refinando…' : '✦ El refinador espera tu respuesta',
+    className: cn(
+      'pointer-events-auto inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1',
+      'border-(--ui-stroke-secondary) bg-(--ui-bg-elevated) text-[0.6875rem] text-(--ui-text-secondary)',
+      'hover:text-foreground'
+    ),
+    onClick: () => {
+      void syncDraftFromComposer()
+      $panel.set(true)
+    },
+    title: 'Abrir el refinador',
+    type: 'button'
+  })
+}
+
 export default {
   id: ID, // must match the folder name
   name: 'Refinar Prompt',
@@ -722,6 +880,13 @@ export default {
       area: 'statusBar.right',
       order: 132,
       render: () => jsx(RefinarChip, {})
+    })
+
+    // Pill bajo el composer: el estado a la vista sin abrir el panel (solo si hay algo pendiente).
+    ctx.register({
+      id: 'pill',
+      area: COMPOSER_AREAS.underside,
+      render: () => jsx(RefinarPill, {})
     })
 
     ctx.registerMany([
