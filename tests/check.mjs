@@ -25,8 +25,13 @@ const src = fs
   .replace(/import \{ jsx, jsxs \} from 'react\/jsx-runtime'/m, '')
   .replace('export default {', 'const PLUGIN = {')
 
+// Los class strings del plugin, ya extraídos: el check de "sin utilidades arbitrarias de geometría"
+// corre DENTRO del script generado, que no ve esta variable.
+const pluginClassValues = [...src.matchAll(/(?:className|class)\s*:\s*(?:cn\(\s*)?'([^']*)'/g)].map(m => m[1])
+
 const stubs = `
 const mem = new Map()
+const PLUGIN_CLASS_VALUES = ${JSON.stringify(pluginClassValues)}
 const listeners = {}
 const notifications = []
 const calls = []
@@ -285,7 +290,9 @@ await refine()
 assert('si el composer tiene texto nuevo, gana el composer', lastCall().params.input.includes('idea nueva escrita en el composer'))
 assert('y ese texto pasa a ser el del panel', $draft.get() === 'idea nueva escrita en el composer')
 
-// el popover tiene altura FIJA: el panel no cambia de tamaño cuando llega la respuesta
+// la geometría del frame va por STYLE inline: las utilidades arbitrarias de Tailwind (corchetes) NO
+// se generan para el plugin (vive fuera del árbol que escanea la app), así que una clase de alto no
+// aplicaba y el popover crecía con el contenido hasta salirse de la pantalla.
 const popoverContent = (() => {
   let found = null
   const walk = node => {
@@ -297,8 +304,12 @@ const popoverContent = (() => {
   walk(chipTree())
   return found
 })()
-assert('el panel tiene altura fija (no se estira al responder)', (popoverContent?.props?.className || '').includes('h-[28rem]'))
+const frameStyle = popoverContent?.props?.style || {}
+assert('el panel acota el alto a 25% de la ventana (style inline)', frameStyle.height === 'clamp(220px, 25vh, 416px)')
+assert('el panel acota el ancho por style inline', frameStyle.width === 'min(38rem, 50vw)' && frameStyle.maxWidth === 'calc(100vw - 1.5rem)')
+assert('el frame recorta lo que sobra (overflow hidden)', frameStyle.overflow === 'hidden')
 assert('el panel monta la vista del refinador', typeof popoverContent?.props?.children?.type === 'function')
+
 
 // 12) historial corto + pill de estado
 forgetRounds()
@@ -377,6 +388,205 @@ const labels = stringsIn(RefinarPanel())
 assert('las preguntas tienen su propia sección', labels.includes('Preguntas del refinador'))
 assert('el encabezado "PROMPT REFINADO (…)" no se le muestra al usuario', !labels.some(s => /PROMPT REFINADO/.test(s)))
 assert('las preguntas se muestran UNA sola vez (sin la caja duplicada)', labels.filter(s => /ME FALTAN DATOS/.test(s)).length === 1)
+forgetRounds()
+
+// 14) D1/D2/D3: cajas por style, stepper de pasos y etiqueta del botón
+const nodesOf = node => {
+  const out = []
+  const walk = n => {
+    if (!n || typeof n !== 'object') return
+    if (Array.isArray(n)) { n.forEach(walk); return }
+    out.push(n)
+    walk(n.props?.children)
+  }
+  walk(node)
+  return out
+}
+const panelTree = () => RefinarPanel()
+const panelLabels = () => stringsIn(panelTree())
+const stepNow = () => {
+  const found = nodesOf(panelTree()).find(n => n.props?.['data-hermes-refinar-step'] !== undefined)
+  return found ? Number(found.props['data-hermes-refinar-step']) : null
+}
+
+// (a) PRIMERA vez con el campo lleno (lo llenó el composer): "Refinar ahora", no "de nuevo"
+forgetRounds()
+draft = ''
+$draft.set('una idea que todavía no se refinó')
+$busy.set(false)
+assert('el encabezado ya no dice "sin contexto en esta conversación"',
+  panelLabels().includes('nunca se refinó en esta conversación') && !panelLabels().some(s => /sin contexto en esta conversación/.test(s)))
+assert('primer refinado con texto en el campo dice "Refinar ahora"',
+  panelLabels().includes('Refinar ahora') && !panelLabels().includes('↻ Refinar de nuevo'))
+
+// (b) el mismo texto ya refinado ⇒ "Refinar de nuevo"
+draft = 'una idea que todavía no se refinó'
+nextAnswer = ANSWER
+await refine()
+assert('el texto que ya se refinó dice "Refinar de nuevo"',
+  panelLabels().includes('↻ Refinar de nuevo') && !panelLabels().includes('Refinar ahora'))
+
+// (c) el stepper marca el paso: 1 sin refinar, 2 esperando respuestas, 3 con resultado
+forgetRounds()
+$draft.set('idea sin refinar para el stepper')
+assert('sin refinar el stepper está en el paso 1', stepNow() === 1)
+assert('el paso 1 dice qué hacer ahora', panelLabels().includes('escribí o pegá tu idea y refiná'))
+assert('el stepper muestra los tres pasos',
+  panelLabels().includes('1 Tu idea') && panelLabels().includes('2 Respuestas') && panelLabels().includes('3 Prompt'))
+
+nextAnswer = ANSWER_Q
+$draft.set('idea que pregunta para el stepper')
+await refine()
+assert('con ronda abierta el stepper está en el paso 2', stepNow() === 2)
+assert('el paso 2 dice qué hacer ahora', panelLabels().includes('respondé las preguntas y apretá Responder'))
+assert('en el paso 2 el primario es Responder y NO refinar de nuevo',
+  panelLabels().includes('Responder') && !panelLabels().includes('↻ Refinar de nuevo') && !panelLabels().includes('Refinar ahora'))
+
+nextAnswer = ANSWER
+$draft.set('respondo las preguntas para el stepper')
+await refine({ answers: 'es en clientes' })
+assert('con resultado el stepper está en el paso 3', stepNow() === 3)
+assert('el paso 3 dice qué hacer ahora', panelLabels().includes('copiá el prompt o usalo en el chat'))
+assert('con ronda respondida el paso 2 NO se marca "no hizo falta"',
+  !panelLabels().some(s => /no hizo falta/.test(s)))
+assert('con ronda respondida el item queda marcado como respondido (answered)',
+  shownItem('sess-1', null)?.answered === true)
+
+// el mismo paso 3 pero SIN ronda de por medio: ahí sí consta que el refinador no preguntó
+forgetRounds()
+nextAnswer = ANSWER
+$draft.set('idea que se refina directo, sin preguntas')
+await refine()
+assert('refinado directo (sin ronda) llega al paso 3', stepNow() === 3)
+assert('sin preguntas de por medio el paso 2 queda como "no hizo falta"',
+  panelLabels().includes('2 Respuestas · no hizo falta'))
+assert('sin ronda el item queda answered=false', shownItem('sess-1', null)?.answered === false)
+
+// un item viejo (guardado antes de este cambio, sin el campo) no afirma nada sobre el paso 2
+writeLast('sess-1', { ...readLast('sess-1'), answered: undefined })
+assert('si el dato no se conoce el paso 2 no se marca',
+  stepNow() === 3 && !panelLabels().some(s => /no hizo falta/.test(s)))
+
+// refinando: el panel lo avisa en el header (antes no daba ninguna señal)
+$busy.set(true)
+assert('mientras refina el panel lo dice en el header', panelLabels().includes('Refinando…'))
+$busy.set(false)
+assert('sin refinado en vuelo el header vuelve a "Refinador"', panelLabels().includes('Refinador'))
+
+// las cajas: alto por style, nunca por una clase arbitraria
+forgetRounds()
+$draft.set('idea sin refinar para las cajas')
+const panelNodes = nodesOf(panelTree())
+const textareas = panelNodes.filter(n => n.type === Textarea)
+const textBoxes = panelNodes.filter(n => /whitespace-pre-wrap/.test(String(n.props?.className)))
+assert('la caja editable fija su alto por style', textareas.length === 1 && textareas[0].props.style?.height === '4.5rem')
+assert('la caja del prompt fija su alto por style', textBoxes.length === 1 && textBoxes[0].props.style?.height === '4.5rem')
+assert('ninguna caja usa una clase de alto con corchetes',
+  ![...textareas, ...textBoxes].some(n => /(?:h|max-h|w)-\\[/.test(String(n.props?.className))))
+const bodyNode = panelNodes.find(n => n.props?.['data-hermes-refinar-body'])
+assert('el bloque del medio es el que scrollea (el frame no cambia)',
+  /overflow-auto/.test(String(bodyNode?.props?.className)) && /min-h-0/.test(String(bodyNode?.props?.className)) && /flex-1/.test(String(bodyNode?.props?.className)))
+
+// (d) red de seguridad: ninguna utilidad arbitraria de GEOMETRÍA en los class strings del plugin
+const GEO_ARBITRARY = /(?:^|[\\s"])(?:h|w|max-h|max-w|min-h|min-w|size|basis)-\\[/
+assert('el plugin tiene class strings que revisar', PLUGIN_CLASS_VALUES.length > 10)
+assert('no quedan utilidades arbitrarias de geometría en los class strings',
+  !PLUGIN_CLASS_VALUES.some(value => GEO_ARBITRARY.test(value)))
+forgetRounds()
+
+// 15) superficie: con una ronda abierta el único que inicia trabajo es Responder; con un refinado en
+// vuelo, ninguno. Antes, "Con contexto del chat" (visible en el paso 2) sobrescribía la entrada de la
+// ronda, "Vaciar contexto" la borraba, Responder vacío caía al borrador y la borraba, y con $busy en
+// true todo seguía clickeable (dos requests que se pisan).
+const buttonNodes = () => nodesOf(panelTree()).filter(n => n.type === Button)
+const buttonNode = label => buttonNodes().find(n => n.props?.children === label)
+const buttonLabelsNow = () => buttonNodes().map(n => String(n.props?.children))
+const tick = () => new Promise(resolve => setTimeout(resolve, 10))
+
+forgetRounds()
+$busy.set(false)
+$draft.set('idea con ronda para la superficie')
+nextAnswer = ANSWER_Q
+await refine()
+const questionsBefore = round()?.questions
+assert('con ronda abierta NO se ofrece "Con contexto del chat"', !buttonLabelsNow().includes('Con contexto del chat'))
+assert('con ronda abierta NO se ofrece "Vaciar contexto"', !buttonLabelsNow().includes('Vaciar contexto'))
+
+// (b) Responder vacío: no manda nada y no borra la ronda
+$answers.set('')
+const emptyResponder = buttonNode('Responder')
+assert('(b) con el campo de respuestas vacío, Responder está deshabilitado',
+  Boolean(emptyResponder) && emptyResponder.props.disabled === true)
+calls.length = 0
+if (emptyResponder) emptyResponder.props.onClick()
+assert('(b) Responder vacío no manda ningún request', calls.length === 0)
+assert('(b) Responder vacío no borra la ronda abierta', round()?.questions === questionsBefore)
+
+// y con texto sí cierra la ronda (el camino bueno sigue vivo)
+$answers.set('1) en clientes  2) solo Chile')
+nextAnswer = ANSWER
+const filledResponder = buttonNode('Responder')
+assert('(b) con respuestas escritas Responder se habilita',
+  Boolean(filledResponder) && filledResponder.props.disabled === false)
+calls.length = 0
+if (filledResponder) filledResponder.props.onClick()
+await tick()
+assert('(b) Responder con texto manda las respuestas y cierra la ronda',
+  lastCall()?.method === 'llm.oneshot' && /solo Chile/.test(lastCall().params.input) && round() === undefined)
+
+// sin ronda, los dos controles vuelven
+forgetRounds()
+$draft.set('idea sin ronda')
+assert('sin ronda vuelven "Con contexto del chat" y "Vaciar contexto"',
+  buttonLabelsNow().includes('Con contexto del chat') && buttonLabelsNow().includes('Vaciar contexto'))
+
+// (e) ⌘K y el atajo llaman refine() directo (sin pasar por el panel): tampoco sobrescriben la ronda
+forgetRounds()
+$draft.set('idea con ronda desde la paleta')
+nextAnswer = ANSWER_Q
+await refine()
+const questionsFromPalette = round()?.questions
+calls.length = 0
+await refine({ useContext: true })
+await refine()
+await refine({ again: 'idea con ronda desde la paleta' })
+assert('(e) con ronda abierta la paleta/el atajo no inician otro refinado', calls.length === 0)
+assert('(e) y la ronda sigue abierta con sus preguntas', round()?.questions === questionsFromPalette)
+
+// (d) refinado en vuelo: nada inicia trabajo
+forgetRounds()
+$busy.set(true)
+const busyPrimary = buttonNode('Refinar ahora') || buttonNode('↻ Refinar de nuevo')
+assert('(d) mientras refina el primario está deshabilitado', Boolean(busyPrimary) && busyPrimary.props.disabled === true)
+assert('(d) mientras refina no se ofrece "Con contexto del chat"', !buttonLabelsNow().includes('Con contexto del chat'))
+calls.length = 0
+await refine()
+if (busyPrimary) busyPrimary.props.onClick()
+await tick()
+assert('(d) mientras refina nada inicia otro trabajo', calls.length === 0)
+$busy.set(false)
+forgetRounds()
+
+// (f) el cierre de una entrada que venía de una ronda (camino prompt.btw) no afirma nada del paso 2
+//     — el dato viaja por hadRound, separado de answering (que borraría la ronda)
+forgetRounds()
+writeRounds({ 'sess-1': { draft: 'idea con ronda sin responder', at: Date.now(), taskId: 'ronda-x', hadQuestions: true } })
+complete('ronda-x', ANSWER)
+assert('(f) un cierre con ronda de por medio NO queda como answered=false', readLast('sess-1')?.answered === undefined)
+assert('(f) el paso 2 no dice "no hizo falta" en ese caso',
+  stepNow() === 3 && !panelLabels().some(s => /no hizo falta/.test(s)))
+
+// y el mismo camino cuando consta que NO hubo ronda: ahí sí se marca
+forgetRounds()
+$draft.set('idea con contexto sin ronda')
+draft = ''
+nextAnswer = ANSWER
+await refine({ useContext: true })
+assert('el camino con contexto sin ronda registra que no hubo ronda', round()?.hadQuestions === false)
+const ctxTask = round()?.taskId
+complete(ctxTask, ANSWER)
+assert('ese cierre sí consta como "no hizo falta"',
+  readLast('sess-1')?.answered === false && panelLabels().includes('2 Respuestas · no hizo falta'))
 forgetRounds()
 
 console.log(checks.map(([l, ok]) => (ok ? 'PASS  ' : 'FAIL  ') + l).join('\\n'))

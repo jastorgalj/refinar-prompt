@@ -317,8 +317,13 @@ function questionsOnly(text) {
     .trim()
 }
 
-/** Guarda la respuesta del refinador: última respuesta + estado de la ronda. */
-function recordAnswer(sessionId, base, text, { openPanel = false, answering = false } = {}) {
+/**
+ * Guarda la respuesta del refinador: última respuesta + estado de la ronda.
+ *   answering — la respuesta salió de una ronda con `ME FALTAN DATOS` que el usuario respondió.
+ *   hadRound  — había una ronda abierta cuando se pidió este refinado (no se respondió). Distinto de
+ *               `answering`: no cierra nada, solo evita afirmar que el paso 2 "no hizo falta".
+ */
+function recordAnswer(sessionId, base, text, { openPanel = false, answering = false, hadRound } = {}) {
   const clean = String(text || '').trim()
   if (!clean) return
   const split = splitAnswer(clean)
@@ -328,6 +333,11 @@ function recordAnswer(sessionId, base, text, { openPanel = false, answering = fa
     prompt: split.prompt,
     rest: split.rest,
     draft: base?.draft || '',
+    // Paso 2 del stepper: `true` si esta respuesta vino de una ronda respondida, `false` si CONSTA
+    // que no hubo ronda, `undefined` si hubo ronda y no se respondió (o el dato no se conoce): en ese
+    // caso no se afirma nada. Antes bastaba "llegué al paso 3" y una ronda respondida se anunciaba
+    // como "no hizo falta".
+    answered: answering ? true : hadRound === false ? false : undefined,
     at: Date.now()
   }
   writeLast(sessionId, item)
@@ -338,7 +348,9 @@ function recordAnswer(sessionId, base, text, { openPanel = false, answering = fa
     // Al historial va solo el refinado CERRADO (el intermedio de una ronda no ensucia la lista).
     pushHistory(sessionId, item)
   } else {
-    rounds[sessionId] = { ...base, at: Date.now(), questions: clean }
+    // La ronda sigue abierta con preguntas: queda registrado que hubo ronda, así el cierre de esta
+    // entrada (si nunca se responde) no puede afirmar que el paso 2 "no hizo falta".
+    rounds[sessionId] = { ...base, at: Date.now(), hadQuestions: true, questions: clean }
   }
   writeRounds(rounds)
   // El panel se abre solo únicamente si seguís en esa conversación: si te cambiaste, el estado
@@ -366,6 +378,9 @@ async function toComposer(sessionId, text, label) {
  *   useContext — camino con el contexto del chat (prompt.btw) en vez del stateless.
  */
 async function refine({ useContext = false, answers = null, again = null } = {}) {
+  // Un refinado en vuelo manda: otro disparo (panel, ⌘K o el atajo) mandaría un segundo request y
+  // las dos respuestas se pisarían.
+  if ($busy.get()) return
   const ids = targetSessions()
   if (!ids.length) {
     host.notify({ kind: 'error', message: 'Refinar: no hay sesión activa.' })
@@ -393,6 +408,17 @@ async function refine({ useContext = false, answers = null, again = null } = {})
   const answering = Boolean(round && round.questions && draft && !retry && (fromPanel || draft !== round.draft))
   // Sin borrador no hay nada que mirar: para refinar el último mensaje del chat hace falta el contexto.
   const withContext = useContext || !draft
+
+  // Con una ronda abierta el único camino es responderla. Cualquier otro refinado (⌘K, el atajo,
+  // "con el contexto del chat") sobrescribe la entrada de la ronda: las preguntas que el usuario
+  // está viendo desaparecen y el resultado llega sin poder cerrarse.
+  if (round?.questions && !answering) {
+    host.notify({
+      kind: 'info',
+      message: 'Refinar: hay preguntas esperando respuesta — respondelas, o vaciá el contexto (⌘K) para empezar de cero.'
+    })
+    return
+  }
 
   const body = answering
     ? roundText(round, draft)
@@ -432,7 +458,9 @@ async function refine({ useContext = false, answers = null, again = null } = {})
         const rounds = readRounds()
         base.taskId = result?.task_id || null
         if (answering) delete rounds[target]
-        else rounds[target] = base
+        // `hadQuestions`: si ya había preguntas en pantalla, este resultado no es una respuesta del
+        // usuario, así que el stepper no puede afirmar que el paso 2 "no hizo falta".
+        else rounds[target] = { ...base, hadQuestions: Boolean(round?.questions) }
         writeRounds(rounds)
         return
       } catch (error) {
@@ -465,7 +493,11 @@ async function refine({ useContext = false, answers = null, again = null } = {})
     }
     if (fromPanel) $answers.set('')
     $busy.set(false)
-    recordAnswer(sessionId, base, result?.text || '', { answering, openPanel: true })
+    recordAnswer(sessionId, base, result?.text || '', {
+      answering,
+      hadRound: Boolean(round?.questions),
+      openPanel: true
+    })
   } catch (error) {
     $busy.set(false)
     host.notify({ kind: 'error', message: `Refinar falló: ${error?.message || error}` })
@@ -491,7 +523,9 @@ function watchCompletions(ctx) {
     if (!entry) return
 
     const [sessionId, round] = entry
-    recordAnswer(sessionId, round, text, { openPanel: true })
+    // `hadRound` va por separado de `answering`: este cierre no responde nada, pero si la entrada
+    // venía de una ronda (o ya tenía preguntas) el paso 2 no puede decir "no hizo falta".
+    recordAnswer(sessionId, round, text, { openPanel: true, hadRound: round?.hadQuestions })
   })
 }
 
@@ -521,14 +555,20 @@ function ago(ts) {
   return mins < 60 ? `hace ${mins} min` : `hace ${Math.round(mins / 60)} h`
 }
 
-// Recuadros de ALTURA FIJA: el panel no cambia de tamaño según el contenido (cada caja scrollea
-// por dentro). El ancho lo pone el popover; acá nunca va un ancho propio.
-const BOX =
-  'h-[8rem] w-full overflow-auto whitespace-pre-wrap rounded-md border border-(--ui-stroke-secondary) p-2 text-xs leading-4'
+// Recuadros de altura fija: el panel no cambia de tamaño según el contenido (cada caja scrollea por
+// dentro). La geometría va por STYLE INLINE: las utilidades arbitrarias de Tailwind (las que se
+// escriben con corchetes) NO existen en el CSS compilado de la app — el plugin vive en
+// `~/.hermes/desktop-plugins`, fuera del árbol que escanea Tailwind — así que la clase no aplicaba y
+// el panel crecía con el contenido hasta salirse de la pantalla. El ancho lo pone el popover.
+const BOX_TEXT =
+  'w-full overflow-auto whitespace-pre-wrap rounded-md border border-(--ui-stroke-secondary) p-2 text-xs leading-4'
 const BOX_EDIT =
-  'h-[8rem] w-full resize-none overflow-auto rounded-md border border-(--ui-stroke-secondary) p-2 text-xs leading-4'
-const BOX_SHORT =
-  'max-h-[5.5rem] w-full overflow-auto whitespace-pre-wrap rounded-md border border-(--ui-stroke-secondary) p-2 text-xs leading-4'
+  'w-full overflow-auto rounded-md border border-(--ui-stroke-secondary) p-2 text-xs leading-4'
+const BOX_HEIGHT = '4.5rem' // cajas de lectura / edición (72 px)
+const BOX_SHORT_MAX_HEIGHT = '3.5rem' // cajas cortas: notas del refinador y preguntas
+const BOX_STYLE = { height: BOX_HEIGHT }
+const BOX_EDIT_STYLE = { height: BOX_HEIGHT, resize: 'none' }
+const BOX_SHORT_STYLE = { maxHeight: BOX_SHORT_MAX_HEIGHT }
 
 /** Una sección del panel: título + acciones a la derecha + el nodo que le pases (caja o textarea). */
 function section(title, actions, bodyNode) {
@@ -550,15 +590,86 @@ function section(title, actions, bodyNode) {
 const tiny = (label, onClick, variant = 'ghost') =>
   jsx(Button, { size: 'micro', variant, onClick, children: label })
 
+// ── pasos del panel: 1 Tu idea → 2 Respuestas → 3 Prompt ────────────────────────────────
+const STEPS = [
+  { n: 1, label: 'Tu idea' },
+  { n: 2, label: 'Respuestas' },
+  { n: 3, label: 'Prompt' }
+]
+
+/**
+ * Paso actual + qué hacer ahora. Se DERIVA del estado, no se guarda: ronda abierta con preguntas →
+ * 2; hay prompt refinado → 3; si no → 1. `answered` viene del resultado mostrado: `true` si salió
+ * de una ronda respondida, `false` si consta que el refinador no preguntó, `undefined` si el dato no
+ * se conoce (items guardados antes de este cambio) — en ese caso el paso 2 no se marca.
+ */
+function panelStep({ waiting, hasResult, answered }) {
+  if (waiting) return { current: 2, answered, hint: 'respondé las preguntas y apretá Responder' }
+  if (hasResult) return { current: 3, answered, hint: 'copiá el prompt o usalo en el chat' }
+  return { current: 1, answered, hint: 'escribí o pegá tu idea y refiná' }
+}
+
+/**
+ * Etiqueta del botón primario: "↻ Refinar de nuevo" SOLO si ESTE texto ya se refinó (hay un
+ * resultado anterior cuyo borrador es el mismo). Antes dependía de "haber texto", y como el campo se
+ * llena solo desde el composer al abrir el panel, la PRIMERA vez ya decía "Refinar de nuevo".
+ */
+function refineLabel(draftText, last) {
+  const text = String(draftText || '').trim()
+  const refined = String(last?.draft || '').trim()
+  return text && text === refined ? '↻ Refinar de nuevo' : 'Refinar ahora'
+}
+
+/** Barra de pasos: el paso actual resaltado, los demás apagados, y la línea de qué hacer ahora. */
+function stepper(step) {
+  const items = []
+  STEPS.forEach((s, index) => {
+    const current = s.n === step.current
+    // El paso 2 sólo se marca "no hizo falta" cuando CONSTA que el refinador no preguntó
+    // (`answered === false`). Si hay ronda respondida (`true`) se dio por cumplido, y si el dato no
+    // se conoce (`undefined`, items viejos) no se afirma nada.
+    const skipped = s.n === 2 && step.current === 3 && step.answered === false
+    items.push(
+      jsx('span', {
+        key: `step-${s.n}`,
+        className: cn(
+          'rounded-full border px-1.5',
+          current
+            ? 'border-(--ui-accent) font-medium text-(--ui-accent)'
+            : 'border-(--ui-stroke-secondary) text-(--ui-text-tertiary)'
+        ),
+        children: `${s.n} ${s.label}${skipped ? ' · no hizo falta' : ''}`
+      })
+    )
+    if (index < STEPS.length - 1) {
+      items.push(jsx('span', { key: `sep-${s.n}`, className: 'text-(--ui-text-tertiary)', children: '→' }))
+    }
+  })
+  return jsxs('div', {
+    'data-hermes-refinar-step': String(step.current),
+    className: 'flex shrink-0 flex-col gap-1',
+    children: [
+      jsx('div', { className: 'flex flex-wrap items-center gap-1 text-[0.6875rem]', children: items }),
+      jsx('div', {
+        'data-hermes-refinar-hint': '1',
+        className: 'text-[0.6875rem] text-(--ui-text-secondary)',
+        children: step.hint
+      })
+    ]
+  })
+}
+
 function RefinarPanel() {
   const focused = useValue(host.state.focusedSessionId)
   const rounds = useValue($rounds)
   useValue($lasts) // re-render cuando llega / se borra una respuesta
   const answers = useValue($answers)
+  const answersText = String(answers || '').trim()
   const rules = useValue($rules)
   const rulesOpen = useValue($rulesOpen)
   const round = focused ? rounds[focused] : null
   const last = readLast(focused)
+  const busy = useValue($busy)
   const allHistory = useValue($history)
   const history = focused ? allHistory[focused] || [] : []
   const shownId = useValue($shownId)
@@ -571,28 +682,39 @@ function RefinarPanel() {
   const waiting = Boolean(round?.questions)
   const edited = rulesEdited()
   const draftText = useValue($draft)
+  const step = panelStep({ waiting, hasResult: Boolean(shown), answered: shown?.answered })
 
   return jsxs('div', {
-    // Altura FIJA: la pone el PopoverContent, así el panel mide siempre lo mismo y no se estira
-    // cuando llega la respuesta. El bloque del medio scrollea; cada caja scrollea por dentro.
-    className: 'flex h-full w-full flex-col gap-3 text-sm',
+    // Geometría: el alto lo pone el PopoverContent (style inline) y acá solo se reparte. Header,
+    // stepper y footer no se mueven (`flex: 0 0 auto`); el bloque del medio es el único que crece y
+    // scrollea, así que nada del contenido puede estirar el frame.
+    style: { height: '100%' },
+    className: 'flex w-full flex-col gap-2 text-sm',
     children: [
       jsxs('div', {
-        className: 'flex shrink-0 items-center justify-between gap-2',
+        style: { flex: '0 0 auto' },
+        className: 'flex items-center justify-between gap-2',
         children: [
-          jsx('div', { className: 'font-medium', children: 'Refinador' }),
+          // Mientras refina, el panel lo dice: antes no daba ninguna señal al refinar desde acá.
+          jsx('div', { className: 'font-medium', children: busy ? 'Refinando…' : 'Refinador' }),
           jsx('div', {
             className: 'text-[0.6875rem] text-(--ui-text-tertiary)',
             children: waiting
               ? 'esperando tus respuestas'
-              : last
-                ? `listo · ${ago(last.at)}`
-                : 'sin contexto en esta conversación'
+              : busy
+                ? 'esperando la respuesta del modelo'
+                : last
+                  ? `listo · ${ago(last.at)}`
+                  : 'nunca se refinó en esta conversación'
           })
         ]
       }),
 
+      // Stepper fijo: en qué paso vas y qué toca ahora.
+      stepper(step),
+
       jsxs('div', {
+        'data-hermes-refinar-body': '1',
         className: 'flex min-h-0 flex-1 flex-col gap-3 overflow-auto pr-1',
         children: [
           // 1) tu idea: EDITABLE acá mismo (al abrir el panel se trae lo que hay en el composer)
@@ -610,6 +732,7 @@ function RefinarPanel() {
             ],
             jsx(Textarea, {
               className: BOX_EDIT,
+              style: BOX_EDIT_STYLE,
               onChange: event => $draft.set(event.target.value),
               placeholder: 'Escribí o pegá tu idea acá (lo que tengas en el composer viene solo al abrir el panel)',
               value: draftText
@@ -631,7 +754,8 @@ function RefinarPanel() {
               tiny('➜ Usar en el chat', () => void toComposer(focused, refined, 'El prompt refinado'), 'outline')
             ],
             jsx('div', {
-              className: BOX,
+              className: BOX_TEXT,
+              style: BOX_STYLE,
               children:
                 refined ||
                 (waiting ? '(sin prompt todavía: el refinador necesita datos)' : '(todavía sin refinar)')
@@ -699,25 +823,23 @@ function RefinarPanel() {
           // encabezado, imposible de leer. Mientras se esperan respuestas las preguntas tienen
           // su propia sección más abajo, así que acá no se repiten.
           shown?.rest && !waiting
-            ? section('Notas del refinador', [], jsx('div', { className: BOX_SHORT, children: shown.rest }))
+            ? section(
+                'Notas del refinador',
+                [],
+                jsx('div', { className: BOX_TEXT, style: BOX_SHORT_STYLE, children: shown.rest })
+              )
             : null,
 
-          // 3) las preguntas del refinador: SU sección, con el campo de respuesta al lado.
+          // 3) las preguntas del refinador: SU sección, con el campo de respuesta debajo. El botón
+          // `Responder` es el primario del paso 2 y vive en el footer (siempre a la vista).
           waiting
             ? section(
                 'Preguntas del refinador',
-                [
-                  jsx(Button, {
-                    size: 'xs',
-                    variant: 'secondary',
-                    onClick: () => void refine({ answers: $answers.get() }),
-                    children: 'Responder'
-                  })
-                ],
+                [],
                 jsxs('div', {
                   className: 'flex flex-col gap-1',
                   children: [
-                    jsx('div', { className: BOX_SHORT, children: questions }),
+                    jsx('div', { className: BOX_TEXT, style: BOX_SHORT_STYLE, children: questions }),
                     jsx(Textarea, {
                       className: 'min-h-16 w-full text-xs',
                       onChange: event => $answers.set(event.target.value),
@@ -781,18 +903,38 @@ function RefinarPanel() {
       }),
 
       jsxs('div', {
-        className: 'flex shrink-0 flex-wrap items-center gap-2',
+        style: { flex: '0 0 auto' },
+        className: 'flex flex-wrap items-center gap-2',
         children: [
-          // El campo de arriba es la fuente de verdad: si tiene texto, se refina eso (lo que ves).
-          // Si está vacío, refine() busca en el composer / último mensaje del chat.
-          jsx(Button, {
-            size: 'xs',
-            variant: 'secondary',
-            onClick: () => (draftText ? void refine({ again: draftText }) : void refine()),
-            children: draftText ? '↻ Refinar de nuevo' : 'Refinar ahora'
-          }),
-          tiny('Con contexto del chat', () => void refine({ useContext: true }), 'outline'),
-          tiny('Vaciar contexto', () => forgetRounds(), 'outline')
+          // Paso 2: el primario es `Responder`, y sólo con texto: apretarlo vacío caía al borrador
+          // del panel, `answering=false`, y `recordAnswer` borraba las preguntas abiertas.
+          // Si no hay ronda: el campo de arriba es la fuente de verdad; la etiqueta dice "de nuevo"
+          // solo si ESTE texto ya se refinó.
+          waiting
+            ? jsx(Button, {
+                size: 'xs',
+                variant: 'secondary',
+                disabled: !answersText,
+                onClick: () => {
+                  if (answersText) void refine({ answers: answersText })
+                },
+                children: 'Responder'
+              })
+            : jsx(Button, {
+                size: 'xs',
+                variant: 'secondary',
+                disabled: busy,
+                onClick: () => (draftText ? void refine({ again: draftText }) : void refine()),
+                children: refineLabel(draftText, last)
+              }),
+          // Con una ronda abierta o un refinado en vuelo estos dos sólo pueden romper lo que está en
+          // curso: `withContext` sobrescribe la entrada de la ronda y `Vaciar` la borra. Se esconden
+          // mientras tanto (la salida de una ronda colgada sigue por ⌘K "nueva idea (vaciar
+          // contexto)" y por el TTL de 30 min).
+          waiting || busy
+            ? null
+            : tiny('Con contexto del chat', () => void refine({ useContext: true }), 'outline'),
+          waiting || busy ? null : tiny('Vaciar contexto', () => forgetRounds(), 'outline')
         ]
       })
     ]
@@ -846,15 +988,23 @@ function RefinarChip() {
           children: icon
         })
       }),
-      // Altura FIJA (h-[28rem]) para que el panel mida siempre lo mismo: lo que crece scrollea
-      // adentro (el bloque del medio y cada caja). El ancho va acá: el default del PopoverContent
-      // es w-72 = 288px y el contenido se salía del recuadro.
+      // Geometría por STYLE INLINE. Las utilidades arbitrarias de Tailwind (las de corchetes) NO se
+      // generan para este plugin — está fuera del árbol que escanea la app — así que el popover caía
+      // al default del SDK (`w-72`, alto automático) y crecía con el contenido hasta salirse de la
+      // pantalla. Tope del usuario: 25% del alto de la ventana (`clamp` deja un mínimo usable).
       jsx(PopoverContent, {
         align: 'end',
         side: 'top',
         sideOffset: 10,
         collisionPadding: 12,
-        className: 'h-[28rem] max-h-[calc(100vh-5rem)] w-[38rem] max-w-[calc(100vw-1.5rem)] overflow-hidden p-3',
+        className: 'p-3',
+        style: {
+          height: 'clamp(220px, 25vh, 416px)',
+          maxHeight: 'calc(100vh - 5rem)',
+          width: 'min(38rem, 50vw)',
+          maxWidth: 'calc(100vw - 1.5rem)',
+          overflow: 'hidden'
+        },
         children: jsx(RefinarPanel, {})
       })
     ]
